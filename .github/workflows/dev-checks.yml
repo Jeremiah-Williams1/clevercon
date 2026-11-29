@@ -4,9 +4,9 @@ name: dev-checks
 # His own ci.yml only runs for `main`, so none of this duplicates it.
 on:
   pull_request:
-    branches: [infra/main]
+    branches: [infra/main, infra/staging]
   push:
-    branches: [infra/main]
+    branches: [infra/main, infra/staging]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
