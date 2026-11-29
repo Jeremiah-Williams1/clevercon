@@ -63,6 +63,17 @@ export interface InputRequestView {
   schema?: Record<string, unknown> | null;
 }
 
+/** One acceptance milestone of a judged hire (its share of the price + judge result). */
+export interface Milestone {
+  id: string;
+  title: string;
+  criteria: string;
+  amountUsdc: number;
+  status: 'pending' | 'accepted' | 'rejected';
+  score?: number;
+  note?: string;
+}
+
 export interface TaskStepView {
   // Step id, needed to answer a needs-input step.
   id?: string;
@@ -70,12 +81,21 @@ export interface TaskStepView {
   action: string;
   status: string;
   estimatedCost: number;
+  // The amount actually owed on release (accepted-milestone aware): equals estimatedCost
+  // until the milestones are judged, then only the accepted total. Clients settle THIS.
+  settlementUsdc?: number;
   service: string | null;
+  // The hired service's id, so the buyer can review it after a settled hire.
+  serviceId?: string | null;
   // The address this step pays (a hire's provider payout address), so the client can
   // settle a delivered hire under the task's rule.
   payee?: string | null;
   // Whether a CONFIRMED release already names this step (so the client pays once).
   paid?: boolean;
+  // Settlement state: paid | pending (delivered, not yet settled) | failed | none.
+  settlementStatus?: 'paid' | 'pending' | 'failed' | 'none';
+  // Acceptance milestones for a judged hire (null for T1 / direct spends).
+  milestones?: Milestone[] | null;
   // Verification tier (T1/T2/T3) and whether a released step was trustlessly verified.
   tier?: string | null;
   verified?: boolean;
@@ -113,6 +133,8 @@ export interface TaskDetail extends Task {
   policyId?: string | null;
   steps: TaskStepView[];
   receipts: Receipt[];
+  // Delivered work awaiting settlement (sum of RELEASED, unpaid, priced steps).
+  pendingSettlementUsdc?: number;
   // True while a T2 step is in its dispute window (buyer can approve early / dispute).
   awaitingApproval?: boolean;
   // True while an async step is asking the buyer a question mid-job.
@@ -170,6 +192,8 @@ export interface CreateTaskInput {
   description?: string;
   // Structured job input for the provider (e.g. { attachment: ArtifactRef }).
   input?: Record<string, unknown>;
+  // Proposed/edited acceptance milestones for a judged hire (normalized server-side).
+  milestones?: { title: string; criteria?: string; amountUsdc?: number }[];
 }
 
 /** Create a task (hire). In demo mode this returns a local stand-in. */
@@ -238,6 +262,37 @@ export async function planInstruction(
   });
 }
 
+/** A proposed acceptance milestone before hire (amounts are rescaled server-side). */
+export interface MilestoneDraft {
+  title: string;
+  criteria?: string;
+  amountUsdc?: number;
+}
+
+/**
+ * Ask the agent to propose acceptance milestones for a judged (T2/T3) hire, from the
+ * buyer's instruction. The buyer may edit these before approving; the server rescales
+ * the amounts to sum to the job price on hire. Returns [] when unavailable (non-fatal),
+ * so the caller can fall back to a single whole-price milestone.
+ */
+export async function proposeMilestones(
+  instruction: string,
+  label: string,
+  price: number,
+): Promise<MilestoneDraft[]> {
+  if (isDemo()) return [];
+  try {
+    const { milestones } = await apiPost<{ milestones: MilestoneDraft[] }>('/agent/milestones', {
+      instruction,
+      label,
+      price,
+    });
+    return milestones ?? [];
+  } catch {
+    return [];
+  }
+}
+
 /** Explain a delivered result in plain language, answering the original request.
  *  Returns '' when no LLM is configured (the caller shows the raw result instead). */
 export async function interpretResult(instruction: string, result: unknown): Promise<string> {
@@ -294,10 +349,9 @@ export async function answerStep(
   response: Record<string, unknown>,
 ): Promise<{ ok: boolean; stepId: string }> {
   if (isDemo()) return { ok: true, stepId };
-  return apiPost<{ ok: boolean; stepId: string }>(
-    `/tasks/${taskId}/steps/${stepId}/answer`,
-    { response },
-  );
+  return apiPost<{ ok: boolean; stepId: string }>(`/tasks/${taskId}/steps/${stepId}/answer`, {
+    response,
+  });
 }
 
 /** The buyer's disputes, newest first. */

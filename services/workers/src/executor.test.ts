@@ -1,5 +1,12 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { executeTask, isAcceptableOutput, releaseHeldStep, pollStep } from './executor.js';
+import {
+  executeTask,
+  isAcceptableOutput,
+  releaseHeldStep,
+  pollStep,
+  toStoredOutput,
+  MAX_STORED_OUTPUT,
+} from './executor.js';
 
 interface Service {
   endpoint: string;
@@ -45,11 +52,35 @@ function mockPrisma(task: Task | null) {
         return s;
       }),
     },
+    // A step with a serviceId triggers loadCredentials -> serviceSetup.findUnique; no
+    // configured setup in these tests, so return null (the job runs without credentials).
+    serviceSetup: { findUnique: vi.fn(async () => null) },
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
   } as any;
 }
 
 const okFetch = vi.fn(async () => new Response('result-body', { status: 200 }));
+
+describe('toStoredOutput', () => {
+  it('stores structured JSON whole (valid JSON, not cut mid-token)', () => {
+    const data = { issues: Array.from({ length: 50 }, (_, i) => ({ n: i, title: `issue ${i}` })) };
+    const stored = toStoredOutput(data);
+    expect(() => JSON.parse(stored)).not.toThrow();
+    expect(JSON.parse(stored)).toEqual(data);
+  });
+
+  it('stores a plain string as-is', () => {
+    expect(toStoredOutput('hello world')).toBe('hello world');
+  });
+
+  it('replaces a pathologically large result with a VALID JSON truncation envelope', () => {
+    const huge = { blob: 'x'.repeat(MAX_STORED_OUTPUT + 10) };
+    const stored = toStoredOutput(huge);
+    const parsed = JSON.parse(stored) as { _truncated?: boolean; bytes?: number };
+    expect(parsed._truncated).toBe(true);
+    expect(parsed.bytes).toBeGreaterThan(MAX_STORED_OUTPUT);
+  });
+});
 
 describe('executeTask', () => {
   it('runs a reachable step and completes the task', async () => {
@@ -192,27 +223,37 @@ describe('executeTask', () => {
     const good = vi.fn(
       async () =>
         new Response(
-          JSON.stringify({ ok: true, contentType: 'application/json', data: { a: 3, b: 5 }, issuedAt: 1 }),
+          JSON.stringify({
+            ok: true,
+            contentType: 'application/json',
+            data: { a: 3, b: 5 },
+            issuedAt: 1,
+          }),
           { status: 200 },
         ),
     );
     const passTask = oneStep('t8', service, { n: 15 });
-    expect((await executeTask(mockPrisma(passTask), good as unknown as typeof fetch, 't8')).status).toBe(
-      'completed',
-    );
+    expect(
+      (await executeTask(mockPrisma(passTask), good as unknown as typeof fetch, 't8')).status,
+    ).toBe('completed');
     expect(passTask.steps[0].status).toBe('RELEASED');
 
     const bad = vi.fn(
       async () =>
         new Response(
-          JSON.stringify({ ok: true, contentType: 'application/json', data: { a: 3, b: 4 }, issuedAt: 1 }),
+          JSON.stringify({
+            ok: true,
+            contentType: 'application/json',
+            data: { a: 3, b: 4 },
+            issuedAt: 1,
+          }),
           { status: 200 },
         ),
     );
     const failTask = oneStep('t9', service, { n: 15 });
-    expect((await executeTask(mockPrisma(failTask), bad as unknown as typeof fetch, 't9')).status).toBe(
-      'failed',
-    );
+    expect(
+      (await executeTask(mockPrisma(failTask), bad as unknown as typeof fetch, 't9')).status,
+    ).toBe('failed');
     expect(failTask.steps[0].error).toContain('verification');
   });
 });
@@ -513,7 +554,11 @@ interface PolledStep {
   inputRequest?: unknown;
   inputResponse?: unknown;
   createdAt: Date;
-  service: { endpoint: string; tier?: string; outputSchema?: Record<string, unknown> | null } | null;
+  service: {
+    endpoint: string;
+    tier?: string;
+    outputSchema?: Record<string, unknown> | null;
+  } | null;
   task: { id: string; status: string; buyerId: string; vaultTaskId: bigint | null } | null;
 }
 
@@ -620,7 +665,8 @@ describe('pollStep', () => {
     const reEnqueueTask = vi.fn(async () => {});
     const res = await pollStep(
       mockPollPrisma(step),
-      (() => envelopeResp({ ok: false, status: 'failed', error: 'boom' })) as unknown as typeof fetch,
+      (() =>
+        envelopeResp({ ok: false, status: 'failed', error: 'boom' })) as unknown as typeof fetch,
       's1',
       { reEnqueueTask, scheduleStepPoll: vi.fn(async () => {}) },
     );
@@ -667,7 +713,9 @@ describe('pollStep', () => {
   });
 
   it('does not poll (or settle) an async step on a disputed task', async () => {
-    const step = parked({ task: { id: 't1', status: 'DISPUTED', buyerId: 'u1', vaultTaskId: null } });
+    const step = parked({
+      task: { id: 't1', status: 'DISPUTED', buyerId: 'u1', vaultTaskId: null },
+    });
     const spy = vi.fn(async () => completedResp());
     const reEnqueueTask = vi.fn(async () => {});
     const res = await pollStep(mockPollPrisma(step), spy as unknown as typeof fetch, 's1', {

@@ -1,0 +1,150 @@
+name: release-packages
+
+# Release path for @clevercon/agent-sdk and @clevercon/mcp. Publishing is MANUAL.
+#   PR into infra/staging or infra/prod, and every push to them : checks only (verify). Never publishes.
+#   Run workflow (workflow_dispatch) on infra/staging : publish <target>-next.<run number> under dist-tag "next"
+#   Run workflow (workflow_dispatch) on infra/prod    : publish <target> under "latest" (only if it was pre-released), tag it in git
+# To release: Actions > release-packages > Run workflow > pick the branch.
+# The publish job runs only in the upstream repo (never in a fork), in an Environment limited to its branch,
+# and uses npm trusted publishing (OIDC): no npm token exists anywhere.
+# One file on purpose: npm's trusted publisher is tied to the workflow FILE NAME, not to a branch.
+# infra/prod does not exist yet; the prod mode cannot run until it does.
+# A manual workflow is listed in Actions only if the file is on the repo's default branch.
+# The branch names are literals (GitHub does not allow variables in `on:`): rename them here to adopt.
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [infra/staging, infra/prod]
+    paths:
+      - 'packages/agent-sdk/**'
+      - 'packages/mcp/**'
+      - 'package-lock.json'
+      - 'ops/ci/check-versions.mjs'
+      - 'ops/ci/release-plan.mjs'
+      - 'ops/ci/release-publish.sh'
+      - '.github/workflows/release-packages.yml'
+  push:
+    branches: [infra/staging, infra/prod]
+    paths:
+      - 'packages/agent-sdk/**'
+      - 'packages/mcp/**'
+      - 'package-lock.json'
+      - 'ops/ci/check-versions.mjs'
+      - 'ops/ci/release-plan.mjs'
+      - 'ops/ci/release-publish.sh'
+      - '.github/workflows/release-packages.yml'
+
+# Never cancel a run that may be publishing.
+concurrency:
+  group: release-packages-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify (build, tests, release plan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      BRANCH: ${{ github.base_ref || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the plan compares against the release tags
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Pick the mode from the target branch
+        run: |
+          case "$BRANCH" in
+            infra/staging) echo "MODE=staging" >> "$GITHUB_ENV" ;;
+            infra/prod) echo "MODE=prod" >> "$GITHUB_ENV" ;;
+            *) echo "unexpected branch: $BRANCH" >&2; exit 1 ;;
+          esac
+
+      - run: npm ci
+
+      - name: Build the SDK, then the MCP
+        run: |
+          npm run build -w @clevercon/agent-sdk
+          npm run build -w @clevercon/mcp
+
+      - name: SDK unit tests
+        run: npx vitest run packages/agent-sdk
+
+      - name: MCP smoke test
+        run: npm test -w @clevercon/mcp
+
+      - name: Version consistency (SDK range, valid versions)
+        run: node ops/ci/check-versions.mjs
+
+      - name: Release plan (what would be published; fails on a version problem)
+        run: node ops/ci/release-plan.mjs
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+
+      - name: Reminder to release after the merge
+        if: github.event_name == 'pull_request'
+        run: |
+          {
+            echo "### After this PR is merged"
+            echo "Nothing is published automatically. To release what the plan above lists:"
+            echo "**Actions > release-packages > Run workflow > branch \`$BRANCH\`.**"
+            echo "If the plan lists only skips, there is nothing to release."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: publish to npm
+    needs: verify
+    # Manual runs only (a PR or a push can never publish) and only in the upstream repo (a fork cannot).
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'clevercon-protocol/clevercon'
+    runs-on: ubuntu-latest # trusted publishing needs GitHub-hosted runners
+    timeout-minutes: 25
+    environment: ${{ github.ref_name == 'infra/prod' && 'npm-prod' || 'npm-staging' }}
+    permissions:
+      contents: write # create the git tags
+      id-token: write # npm trusted publishing (OIDC) and provenance
+    env:
+      BRANCH: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22 # trusted publishing needs Node 22.14 or newer
+
+      - name: npm 11.5.1 or newer (trusted publishing needs it)
+        run: |
+          have="$(npm --version)"
+          if [ "$(printf '%s\n' 11.5.1 "$have" | sort -V | head -n1)" != "11.5.1" ]; then
+            npm install -g npm@11
+          fi
+          npm --version
+
+      - name: Pick the mode from the branch
+        run: |
+          case "$BRANCH" in
+            infra/staging) echo "MODE=staging" >> "$GITHUB_ENV" ;;
+            infra/prod) echo "MODE=prod" >> "$GITHUB_ENV" ;;
+            *) echo "unexpected branch: $BRANCH" >&2; exit 1 ;;
+          esac
+
+      - run: npm ci
+
+      - name: Plan again, right before publishing (the registry may have changed since the verify job)
+        id: plan
+        run: node ops/ci/release-plan.mjs
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+
+      - name: Publish (SDK first), tag stable releases
+        run: bash ops/ci/release-publish.sh
+        env:
+          PLAN: ${{ steps.plan.outputs.plan }}

@@ -4,7 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { Worker } from 'bullmq';
 import { Emitter } from '@socket.io/redis-emitter';
 import { Redis } from 'ioredis';
-import { PrismaClient } from '@clevercon/db';
+import { PrismaClient, recordNotification } from '@clevercon/db';
 import {
   TASK_QUEUE,
   PROOF_QUEUE,
@@ -14,6 +14,8 @@ import {
   STEP_POLL_QUEUE,
   HEALTH_QUEUE,
   healthQueue,
+  RECONCILE_QUEUE,
+  reconcileQueue,
   redisConnection,
   redisUrl,
   type TaskExecutionJob,
@@ -29,6 +31,7 @@ import {
   settleStep,
   settleBatch,
   finalizeTaskIfComplete,
+  reconcileSettlements,
   type BatchSettlePayload,
 } from './settlement.js';
 import { deliverWebhooks } from './webhooks.js';
@@ -66,6 +69,20 @@ function main(): void {
             status: result.status,
             stepsRun: result.stepsRun,
           });
+          // In-app feed entry (the socket already nudged the bell via task.updated).
+          await recordNotification(prisma, {
+            userId: result.buyerId,
+            type: `task.${result.status}`,
+            title: result.status === 'completed' ? 'Your hire is complete' : 'Your hire failed',
+            body:
+              result.status === 'completed'
+                ? 'The delivery is ready. Review it and leave a rating.'
+                : 'The job could not be completed; any locked funds are released.',
+            data: { taskId: job.data.taskId },
+          });
+          emitter
+            .to(`user:${result.buyerId}`)
+            .emit('notification', { type: `task.${result.status}` });
         }
       }
       return result;
@@ -129,6 +146,14 @@ function main(): void {
         };
         emitter.to(`user:${result.providerId}`).emit('job.paid', paid);
         await deliverWebhooks(prisma, result.providerId, 'job.paid', paid);
+        await recordNotification(prisma, {
+          userId: result.providerId,
+          type: 'job.paid',
+          title: `You got paid $${(result.amountUsdc ?? 0).toFixed(2)}`,
+          body: result.serviceName ? `For ${result.serviceName}.` : 'A hire you delivered settled.',
+          data: { taskId: result.taskId ?? undefined, amount: result.amountUsdc },
+        });
+        emitter.to(`user:${result.providerId}`).emit('notification', { type: 'job.paid' });
       }
       // A transient failure (RPC blip, timeout, sequence contention) should retry
       // with backoff: throw so BullMQ re-runs the job (settleStep is idempotent,
@@ -192,8 +217,16 @@ function main(): void {
         });
         if (step && step.task.status === 'RUNNING') {
           await prisma.task.update({ where: { id: step.taskId }, data: { status: 'FAILED' } });
+          // Record WHY on the step so get_task / the activity feed surface the real
+          // reason instead of a null error an operator cannot diagnose.
+          await prisma.taskStep
+            .update({
+              where: { id: job.data.stepId },
+              data: { error: `settlement failed: ${err.message}` },
+            })
+            .catch(() => {});
           logger.error(
-            { taskId: step.taskId, stepId: job.data.stepId },
+            { taskId: step.taskId, stepId: job.data.stepId, err: err.message },
             'settlement exhausted retries; task marked FAILED',
           );
           emitter
@@ -296,15 +329,41 @@ function main(): void {
   const healthQ = healthQueue();
   void healthQ
     .upsertJobScheduler('health-sweep', { every: HEALTH_SWEEP_MS }, { name: 'sweep' })
-    .catch((err) => logger.error({ err: (err as Error).message }, 'failed to schedule health sweep'));
-  const healthWorker = new Worker(
-    HEALTH_QUEUE,
-    async () => sweepHealth(prisma, fetch),
-    { connection: redisConnection(), concurrency: 1 },
-  );
+    .catch((err) =>
+      logger.error({ err: (err as Error).message }, 'failed to schedule health sweep'),
+    );
+  const healthWorker = new Worker(HEALTH_QUEUE, async () => sweepHealth(prisma, fetch), {
+    connection: redisConnection(),
+    concurrency: 1,
+  });
   healthWorker.on('completed', (_job, result) => logger.info({ result }, 'health sweep processed'));
   healthWorker.on('failed', (_job, err) =>
     logger.error({ err: err.message }, 'health sweep failed'),
+  );
+
+  // Settlement reconciliation: one repeatable scheduler across all worker instances
+  // re-drives any delivered-but-unpaid step (RELEASED with no CONFIRMED release) so a
+  // lost enqueue, a retry-exhausted job, or a hire whose policy never attached still
+  // pays the provider. settleStep is idempotent, so this never double-pays.
+  const RECONCILE_SWEEP_MS =
+    Math.max(60, Number(process.env.SETTLEMENT_RECONCILE_SECONDS ?? 120)) * 1000;
+  const reconcileQ = reconcileQueue();
+  void reconcileQ
+    .upsertJobScheduler('settlement-reconcile', { every: RECONCILE_SWEEP_MS }, { name: 'sweep' })
+    .catch((err) =>
+      logger.error({ err: (err as Error).message }, 'failed to schedule settlement reconcile'),
+    );
+  const reconcileWorker = new Worker(RECONCILE_QUEUE, async () => reconcileSettlements(prisma), {
+    connection: redisConnection(),
+    concurrency: 1,
+  });
+  reconcileWorker.on('completed', (_job, result) => {
+    // Quiet when there was nothing to do; log only when the sweep actually acted.
+    if (result && (result.scanned ?? 0) > 0)
+      logger.info({ result }, 'settlement reconcile processed');
+  });
+  reconcileWorker.on('failed', (_job, err) =>
+    logger.error({ err: err.message }, 'settlement reconcile failed'),
   );
 
   logger.info(
@@ -319,6 +378,7 @@ function main(): void {
     await releaseWorker.close();
     await pollWorker.close();
     await healthWorker.close();
+    await reconcileWorker.close();
     await batchWorker.close();
     await prisma.$disconnect();
     process.exit(0);

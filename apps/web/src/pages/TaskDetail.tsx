@@ -27,10 +27,10 @@ import {
 } from '../lib/tasks';
 import { getDelegate } from '../lib/vault';
 import { PrivacyReveal } from '../components/PrivacyReveal';
+import { LeaveReview } from '../components/Reviews';
 import { config } from '../config';
 
-const NON_TERMINAL = (status: string) =>
-  !['COMPLETED', 'FAILED', 'CANCELLED'].includes(status);
+const NON_TERMINAL = (status: string) => !['COMPLETED', 'FAILED', 'CANCELLED'].includes(status);
 
 const EXPLORER_NET = config.network === 'mainnet' ? 'public' : 'testnet';
 const explorerTx = (hash: string) => `https://stellar.expert/explorer/${EXPLORER_NET}/tx/${hash}`;
@@ -320,9 +320,7 @@ function DisputePanel({ taskId }: { taskId: string }) {
               )}
             </div>
             {d.reason && <p className="mt-1 text-slate-400">Reason: {d.reason}</p>}
-            {d.resolution && (
-              <p className="mt-1 text-emerald-300/90">Resolution: {d.resolution}</p>
-            )}
+            {d.resolution && <p className="mt-1 text-emerald-300/90">Resolution: {d.resolution}</p>}
           </div>
         ))}
       </div>
@@ -377,7 +375,8 @@ export function TaskDetail() {
     queryFn: () => getTask(id),
     // While a job is running, waiting on an answer, or in its dispute window, poll
     // so live progress and a pending question appear without a manual refresh.
-    refetchInterval: (query) => (query.state.data && NON_TERMINAL(query.state.data.status) ? 4000 : false),
+    refetchInterval: (query) =>
+      query.state.data && NON_TERMINAL(query.state.data.status) ? 4000 : false,
   });
 
   return (
@@ -499,8 +498,8 @@ export function TaskDetail() {
                     {s.verified && (
                       <div className="mt-2 inline-flex items-center gap-1.5 text-[11px] text-emerald-300">
                         <ShieldCheck size={12} className="shrink-0" />
-                        Trustlessly verified before payment — the result was re-checked on-chain,
-                        not just accepted.
+                        Trustlessly verified before payment: the result was re-checked on-chain, not
+                        just accepted.
                       </div>
                     )}
                     {s.qualityRating != null && (
@@ -511,6 +510,49 @@ export function TaskDetail() {
                           {s.qualityNote ? ` · ${s.qualityNote}` : ''}
                           <span className="text-slate-500"> (advisory, not a payment gate)</span>
                         </span>
+                      </div>
+                    )}
+                    {s.milestones && s.milestones.length > 0 && (
+                      <div className="mt-2 rounded-lg border border-white/10 bg-white/[0.02] p-2">
+                        <div className="text-[11px] font-medium text-slate-400">
+                          Acceptance milestones
+                        </div>
+                        <ul className="mt-1 space-y-1">
+                          {s.milestones.map((m) => (
+                            <li
+                              key={m.id}
+                              className="flex items-start justify-between gap-2 text-[11px]"
+                            >
+                              <span className="min-w-0">
+                                <span className="text-slate-300">{m.title}</span>
+                                {m.criteria && (
+                                  <span className="text-slate-500">: {m.criteria}</span>
+                                )}
+                                {typeof m.score === 'number' && (
+                                  <span className="text-sky-300">
+                                    {' '}
+                                    · judged {m.score.toFixed(1)}/5
+                                  </span>
+                                )}
+                                {m.note && <span className="text-slate-500"> ({m.note})</span>}
+                              </span>
+                              <span className="shrink-0 text-right">
+                                <span className="text-slate-400">${m.amountUsdc.toFixed(2)}</span>
+                                <span
+                                  className={`ml-1 ${
+                                    m.status === 'accepted'
+                                      ? 'text-emerald-300'
+                                      : m.status === 'rejected'
+                                        ? 'text-rose-300'
+                                        : 'text-slate-500'
+                                  }`}
+                                >
+                                  {m.status}
+                                </span>
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
                       </div>
                     )}
                     {s.artifact && (
@@ -591,6 +633,37 @@ export function TaskDetail() {
               </div>
             )}
           </div>
+
+          {task.status === 'COMPLETED' &&
+            (() => {
+              // One review per distinct hired service on this settled task. The API is
+              // the authority on whether it is reviewable (settled + one per hire).
+              const seen = new Set<string>();
+              const services = task.steps.filter((s) => {
+                if (!s.serviceId || seen.has(s.serviceId)) return false;
+                seen.add(s.serviceId);
+                return true;
+              });
+              if (services.length === 0) return null;
+              return (
+                <div className="rounded-2xl bg-white/[0.04] p-6">
+                  <div className="flex items-center gap-2 text-slate-300">
+                    <Sparkles size={18} className="text-violet-300" />
+                    <h2 className="font-semibold">Rate your hire</h2>
+                  </div>
+                  <div className="mt-4 space-y-3">
+                    {services.map((s) => (
+                      <LeaveReview
+                        key={s.serviceId}
+                        taskId={task.id}
+                        serviceId={s.serviceId as string}
+                        serviceName={s.service}
+                      />
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
         </>
       )}
     </section>

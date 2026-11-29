@@ -43,6 +43,17 @@ model User {
   agentWallet    AgentWallet?
   orgsCreated    Organization[]       @relation("OrgCreator")
   orgMemberships OrganizationMember[] @relation("OrgMemberships")
+  reviews        Review[]             @relation("AuthoredReviews")
+  notifications  Notification[]
+
+  // Optional email for transactional notifications (Resend). The app is wallet-first,
+  // so this is opt-in; no email = in-app notifications only. Verified (via a short code)
+  // before any email is sent, so a typo'd or unowned address never receives mail.
+  email              String?
+  emailVerified      Boolean   @default(false)
+  emailVerifiedAt    DateTime?
+  emailVerifyCode    String? // hashed 6-digit code sent to a pending email
+  emailVerifyExpires DateTime?
 
   @@map("users")
 }
@@ -284,6 +295,7 @@ model Service {
   reputation ServiceReputation?
   steps      TaskStep[]
   bonds      ServiceBond[]
+  reviews    Review[]
 
   @@index([providerId])
   @@index([ownerOrgId])
@@ -323,11 +335,72 @@ model ServiceReputation {
   lastSettled    DateTime?
   disputes       Int       @default(0)
   disputesUpheld Int       @default(0)
+  // Buyer reviews (P3): denormalized average (1-5) + count, recomputed on each review
+  // write, so the directory can sort/surface rating without aggregating every read.
+  avgRating      Float     @default(0)
+  reviewCount    Int       @default(0)
   lastUpdated    DateTime  @updatedAt
 
   service Service @relation(fields: [serviceId], references: [id], onDelete: Cascade)
 
   @@map("service_reputation")
+}
+
+// A buyer's review of a service after a SETTLED hire (P3). Sybil-resistant: one review
+// per task (@@unique taskId), creatable only by the task's buyer once the hire settled.
+// The provider may post a single `response`; abuse is `flagged` for the operator.
+model Review {
+  id          String    @id @default(cuid())
+  serviceId   String
+  taskId      String    @unique // one review per hire
+  authorId    String // the buyer who hired
+  rating      Int // 1..5
+  text        String?
+  response    String? // the provider's single reply
+  respondedAt DateTime?
+  flagged     Boolean   @default(false)
+  flagReason  String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  service Service @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  author  User    @relation("AuthoredReviews", fields: [authorId], references: [id])
+
+  @@index([serviceId])
+  @@index([authorId])
+  @@map("reviews")
+}
+
+// An in-app notification in a user's feed (P4). Created by the API (reviews, disputes)
+// and the worker (job delivered/paid/failed) via the shared recordNotification helper,
+// and surfaced in the bell. `data` carries deep-link ids { taskId?, serviceId?, ... }.
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  type      String // event key, e.g. job.paid | dispute.opened | review.received
+  title     String
+  body      String?
+  data      Json?
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, read])
+  @@index([userId, createdAt])
+  @@map("notifications")
+}
+
+// A user's per-event delivery preference (P4). Absent = the event's defaults apply
+// (in-app on; email on only for high-signal events when an email is verified).
+model NotificationPreference {
+  userId String
+  type   String // event key, or '*' for the global default
+  inApp  Boolean @default(true)
+  email  Boolean @default(false)
+
+  @@id([userId, type])
+  @@map("notification_preferences")
 }
 
 // A provider's optional slashable stake (phased, P3). Unused until bonds ship;
@@ -424,6 +497,11 @@ model TaskStep {
   error         String?
   qualityRating Float? // advisory LLM-judge score (0-5) of the delivery vs the service rubric
   qualityNote   String? // one-line rationale from the judge (advisory; never gates payment)
+  // Acceptance milestones for a judged (T2/T3) hire: an array of
+  // { id, title, criteria, amountUsdc, status, score?, note? } whose amounts sum to the
+  // step price. The planner proposes them (user-editable), the judge scores each on
+  // delivery, and P2 releases per accepted milestone. Null for T1 / direct spends.
+  milestones    Json?
   artifact      Json? // ArtifactRef {url, hash, contentType, size} when the provider returns a file
   latencyMs     Int?
   // Async / needs-input execution state (marketplace v2). See service-manifest.ts.

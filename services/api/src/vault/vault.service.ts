@@ -1,9 +1,10 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { StrKey } from '@stellar/stellar-sdk';
-import { Prisma, PaymentMethod, PaymentStatus, StepStatus } from '@clevercon/db';
+import { Prisma, PaymentMethod, PaymentStatus, StepStatus, TaskStatus } from '@clevercon/db';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { VaultContractService, type PublicRuleInput } from './vault-contract.service.js';
 import { DelegateService } from './delegate.service.js';
+import { settlementAmount } from '../tasks/milestones.js';
 
 const ZERO = new Prisma.Decimal(0);
 
@@ -284,11 +285,17 @@ export class VaultService {
       try {
         const step = await this.prisma.taskStep.findFirst({
           where: { id: stepId, taskId, task: { buyerId: userId } },
-          include: { service: { select: { stellarAddress: true } }, task: { select: { asset: true } } },
+          include: {
+            service: { select: { stellarAddress: true } },
+            task: { select: { asset: true } },
+          },
         });
         if (!step || step.status !== StepStatus.RELEASED) continue;
         const expected = step.payee ?? step.service?.stellarAddress ?? null;
         if (!expected || expected !== payees[i]) continue;
+        // Record what was actually released: the accepted-milestone total (the escrow-
+        // feel amount), not the full step price, so earnings match the on-chain money.
+        const amount = settlementAmount(step.milestones, Number(step.estimatedCost));
         await this.prisma.payment.create({
           data: {
             taskId,
@@ -296,7 +303,7 @@ export class VaultService {
             fromAddress: this.contract.contractAddress || 'vault',
             toAddress: payees[i],
             asset: step.task?.asset ?? this.contract.usdcAsset,
-            amount: step.estimatedCost,
+            amount: new Prisma.Decimal(amount),
             method: PaymentMethod.VAULT_RELEASE,
             status: PaymentStatus.CONFIRMED,
             txHash,
@@ -371,7 +378,8 @@ export class VaultService {
     const { hire, ...release } = params;
     const user = await this.primaryAddress(userId);
     const txHash = await this.contract.releaseProvedKeyless({ user, ...release });
-    if (hire) await this.recordHireSettlements(userId, hire.taskId, hire.stepIds, params.payees, txHash);
+    if (hire)
+      await this.recordHireSettlements(userId, hire.taskId, hire.stepIds, params.payees, txHash);
     return { txHash };
   }
 
@@ -511,9 +519,14 @@ export class VaultService {
         locked: 0,
         totalDeposited: 0,
         totalSpent: 0,
+        pendingSettlementUsdc: 0,
         accounts: [],
       };
     }
+
+    // Delivered-but-unsettled hire spend (from the DB), surfaced so an agent reasoning
+    // about `available` does not over-commit money already owed to a provider.
+    const pendingSettlementUsdc = await this.pendingSettlement(userId);
 
     // Authoritative headline: the primary wallet's position read live from the
     // ACTIVE vault. The mirror below is keyed by (address, asset) not by vault id,
@@ -530,6 +543,7 @@ export class VaultService {
             locked: onchain.locked,
             totalDeposited: onchain.totalDeposited,
             totalSpent: onchain.totalSpent,
+            pendingSettlementUsdc,
             accounts: [
               {
                 address: addresses[0],
@@ -549,6 +563,7 @@ export class VaultService {
           locked: 0,
           totalDeposited: 0,
           totalSpent: 0,
+          pendingSettlementUsdc,
           accounts: [],
         };
       } catch {
@@ -584,6 +599,7 @@ export class VaultService {
       locked: n(locked),
       totalDeposited: n(totalDeposited),
       totalSpent: n(totalSpent),
+      pendingSettlementUsdc,
       accounts: rows.map((r) => ({
         address: r.address,
         asset: r.asset,
@@ -593,5 +609,43 @@ export class VaultService {
         activeTasks: r.activeTasks,
       })),
     };
+  }
+
+  /**
+   * Sum of delivered-but-unsettled hire spend for the user: RELEASED, priced steps with
+   * a payee and no CONFIRMED VAULT_RELEASE payment yet. A budget hint (not authoritative;
+   * on-chain is), so an agent subtracts money already owed before committing more.
+   */
+  private async pendingSettlement(userId: string): Promise<number> {
+    try {
+      const steps = await this.prisma.taskStep.findMany({
+        where: {
+          status: StepStatus.RELEASED,
+          estimatedCost: { gt: 0 },
+          task: { buyerId: userId, status: { notIn: [TaskStatus.FAILED, TaskStatus.CANCELLED] } },
+          payments: {
+            none: { method: PaymentMethod.VAULT_RELEASE, status: PaymentStatus.CONFIRMED },
+          },
+        },
+        select: {
+          estimatedCost: true,
+          milestones: true,
+          payee: true,
+          service: { select: { stellarAddress: true } },
+        },
+        take: 500,
+      });
+      // Owe only the accepted-milestone total (full price until judged); a fully
+      // rejected step owes nothing, matching what the client actually releases.
+      return steps.reduce(
+        (sum, s) =>
+          s.payee || s.service?.stellarAddress
+            ? sum + settlementAmount(s.milestones, Number(s.estimatedCost))
+            : sum,
+        0,
+      );
+    } catch {
+      return 0;
+    }
   }
 }

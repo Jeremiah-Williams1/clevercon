@@ -18,6 +18,7 @@ import type {
 import { satisfiedKeys, unmetPrerequisites, unmetMessage } from '../services/prerequisites.js';
 import { validateAgainstSchema, type SchemaDoc } from './schema-check.js';
 import { checkEligibility, type EligibilityRules } from '../policies/eligibility.js';
+import { normalizeMilestones, tierUsesMilestones, settlementAmount } from './milestones.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { QueueService } from '../queue/queue.service.js';
 import { VaultContractService } from '../vault/vault-contract.service.js';
@@ -46,6 +47,9 @@ export interface CreateTaskParams {
   description?: string;
   /** Structured job input for the provider (e.g. an attachment ArtifactRef). */
   input?: Record<string, unknown>;
+  /** Proposed acceptance milestones for a judged (T2/T3) hire (planner output, optionally
+   *  edited by the buyer). Normalized server-side to sum to the price; ignored for T1/free. */
+  milestones?: unknown;
   /** Client-supplied Idempotency-Key: a retry with the same key returns the original task. */
   idempotencyKey?: string;
 }
@@ -296,10 +300,10 @@ export class TasksService {
           where: { id: params.policyId, userId },
           select: { eligibility: true },
         });
-        const check = checkEligibility(
-          (policy?.eligibility as EligibilityRules | null) ?? null,
-          { id: service.id, tier: service.tier },
-        );
+        const check = checkEligibility((policy?.eligibility as EligibilityRules | null) ?? null, {
+          id: service.id,
+          tier: service.tier,
+        });
         if (!check.ok) throw new BadRequestException(`Hire blocked by your rule: ${check.reason}`);
       }
       directPayee = service.stellarAddress ?? null;
@@ -307,6 +311,17 @@ export class TasksService {
       const cost = fn
         ? new Prisma.Decimal(functionAmount(fn))
         : (service.pricePerCall as Prisma.Decimal);
+      // Acceptance milestones for a judged (T2/T3), priced hire: normalize the proposal
+      // (client-provided, from the planner/editor) against the price, or default to one
+      // milestone = the whole price. T1 / free hires get none (auto-verified).
+      const milestones =
+        tierUsesMilestones(service.tier) && Number(cost) > 0
+          ? normalizeMilestones(
+              params.milestones,
+              Number(cost),
+              fn ? fn.label : (service.name ?? 'Deliver'),
+            )
+          : null;
       data.steps = {
         create: [
           {
@@ -318,6 +333,7 @@ export class TasksService {
             estimatedCost: cost,
             status: StepStatus.PENDING,
             ...(params.input ? { input: params.input as Prisma.InputJsonValue } : {}),
+            ...(milestones ? { milestones: milestones as unknown as Prisma.InputJsonValue } : {}),
           },
         ],
       };
@@ -368,6 +384,14 @@ export class TasksService {
       }
     }
     if (policyId) {
+      // Attach the bounding policy to the task up front, decoupled from the on-chain
+      // lock below. Settlement binds to task.policy.commitment and can lazily lock the
+      // task itself, so a skipped or failed eager lock here (delegate not yet
+      // registered, a transient RPC error) must NOT leave the task with no policy and
+      // therefore permanently unsettleable. The reconciliation sweep then pays it.
+      await this.prisma.task
+        .update({ where: { id: created.id }, data: { policy: { connect: { id: policyId } } } })
+        .catch(() => {});
       await this.lockOnChain(userId, created.id, policyId, params.budget);
     }
     // A task with steps (a DIRECT hire) is ready to run now; hand it to the
@@ -606,7 +630,12 @@ export class TasksService {
    * than waiting for the next scheduled poll. Ownership is enforced (the task must
    * be the caller's), and only an INPUT_REQUIRED step can be answered.
    */
-  async answerStep(userId: string, taskId: string, stepId: string, response: Record<string, unknown>) {
+  async answerStep(
+    userId: string,
+    taskId: string,
+    stepId: string,
+    response: Record<string, unknown>,
+  ) {
     const task = await this.prisma.task.findFirst({
       where: { id: taskId, buyerId: userId },
       select: { id: true },
@@ -624,7 +653,8 @@ export class TasksService {
     const ir = step.inputRequest as InputRequest | null;
     if (ir?.schema) {
       const check = validateAgainstSchema(response, ir.schema as SchemaDoc);
-      if (!check.ok) throw new BadRequestException(`answer does not match the question: ${check.reason}`);
+      if (!check.ok)
+        throw new BadRequestException(`answer does not match the question: ${check.reason}`);
     }
     await this.prisma.taskStep.update({
       where: { id: stepId },
@@ -662,7 +692,9 @@ export class TasksService {
         steps: {
           orderBy: { index: 'asc' },
           include: {
-            service: { select: { name: true, tier: true, verification: true, stellarAddress: true } },
+            service: {
+              select: { name: true, tier: true, verification: true, stellarAddress: true },
+            },
           },
         },
         payments: { orderBy: { createdAt: 'desc' } },
@@ -674,13 +706,28 @@ export class TasksService {
     // via record-payment. The client uses this to settle a delivered, unpaid hire
     // under the task's rule, and to avoid paying twice.
     const paidStepIds = new Set(
-      t.payments.filter((p) => p.status === PaymentStatus.CONFIRMED && p.stepId).map((p) => p.stepId!),
+      t.payments
+        .filter((p) => p.status === PaymentStatus.CONFIRMED && p.stepId)
+        .map((p) => p.stepId!),
     );
     const spent = Number(
       t.payments
         .filter((p) => p.status === PaymentStatus.CONFIRMED)
         .reduce((acc, p) => acc.add(p.amount), new Prisma.Decimal(0)),
     );
+    // Delivered-but-not-yet-paid: a RELEASED step with a payee and a price that no
+    // CONFIRMED release names yet. Surfaced so spend is never silently understated
+    // between delivery and settlement (the reviewer's "paid:false, spent:0" gap).
+    const pendingSettlementUsdc = t.steps
+      .filter(
+        (s) =>
+          s.status === StepStatus.RELEASED &&
+          !paidStepIds.has(s.id) &&
+          !!(s.payee ?? s.service?.stellarAddress),
+      )
+      // Owe only the accepted-milestone total (full price until judged); a fully
+      // rejected step owes nothing and drops out, so pending never overstates.
+      .reduce((acc, s) => acc + settlementAmount(s.milestones, Number(s.estimatedCost)), 0);
     return {
       id: t.id,
       title: t.title,
@@ -689,6 +736,9 @@ export class TasksService {
       status: t.status,
       budget: Number(t.budget),
       spent,
+      // Delivered work awaiting settlement (so a COMPLETED task with unpaid steps reads
+      // honestly): paid = spent, still-owed = pendingSettlementUsdc.
+      pendingSettlementUsdc,
       asset: t.asset,
       // The rule bounding this task (metadata; the client settles a delivered hire
       // under the lane it already picked at hire time, not by re-deriving from here).
@@ -703,52 +753,74 @@ export class TasksService {
       awaitingInput: t.steps.some((s) => s.status === StepStatus.INPUT_REQUIRED),
       createdAt: t.createdAt,
       updatedAt: t.updatedAt,
-      steps: t.steps.map((s) => ({
-        // The step id, so the dapp/agent can answer a needs-input step.
-        id: s.id,
-        index: s.index,
-        action: s.action,
-        status: s.status,
-        estimatedCost: Number(s.estimatedCost),
-        service: s.service?.name ?? null,
-        // The address this step pays: a hire pays its service's payout address, a
-        // pay/disburse step names its own payee. The client needs it to settle.
-        payee: s.payee ?? s.service?.stellarAddress ?? null,
-        // Whether this step has already been paid (a CONFIRMED release names it), so
-        // the client settles a delivered-but-unpaid step exactly once.
-        paid: paidStepIds.has(s.id),
-        // Verification tier (T1 trustless / T2 attestable / T3 human) + whether this
-        // released step was TRUSTLESSLY verified (a T1 check the worker re-ran and
-        // passed, not merely accepted), so the Job view can badge a verified delivery.
-        tier: s.service?.tier ?? null,
-        verified: (() => {
-          const method = (s.service?.verification as { method?: string } | null)?.method;
-          return (
-            s.status === StepStatus.RELEASED &&
-            s.service?.tier === 'T1' &&
-            !!method &&
-            method !== 'attest' &&
-            method !== 'manual'
-          );
-        })(),
-        latencyMs: s.latencyMs,
-        error: s.error,
-        // Advisory LLM-judge signal for the buyer (0-5 + rationale); never gates pay.
-        qualityRating: s.qualityRating,
-        qualityNote: s.qualityNote,
-        // A file the provider delivered: {url, hash, contentType, size} (downloadable + hash-verifiable).
-        artifact: s.artifact,
-        // Async progress a working step last reported: { pct?, message? }.
-        progress: s.progress,
-        // The question a provider asked mid-job (set while status is INPUT_REQUIRED):
-        // { requestId, prompt, schema? }. The buyer answers it to resume the job.
-        inputRequest: s.inputRequest,
-        // When held, the moment it auto-releases if left undisputed (the countdown).
-        releaseAt: s.releaseAt,
-        // The provider's returned result for this step, so the buyer sees what
-        // they paid for (truncated to 2000 chars at execution time).
-        output: s.output,
-      })),
+      steps: t.steps.map((s) => {
+        // The escrow-feel release amount actually owed: the full price until the
+        // milestones are judged, then only the accepted milestones' total. The client
+        // settles THIS amount (not estimatedCost) so a hire pays only for accepted work.
+        const settlementUsdc = settlementAmount(s.milestones, Number(s.estimatedCost));
+        return {
+          // The step id, so the dapp/agent can answer a needs-input step.
+          id: s.id,
+          index: s.index,
+          action: s.action,
+          status: s.status,
+          estimatedCost: Number(s.estimatedCost),
+          // The amount owed on release (accepted-milestone aware); clients pay this.
+          settlementUsdc,
+          service: s.service?.name ?? null,
+          // The hired service's id, so the buyer can review it after a settled hire.
+          serviceId: s.serviceId ?? null,
+          // The address this step pays: a hire pays its service's payout address, a
+          // pay/disburse step names its own payee. The client needs it to settle.
+          payee: s.payee ?? s.service?.stellarAddress ?? null,
+          // Whether this step has already been paid (a CONFIRMED release names it), so
+          // the client settles a delivered-but-unpaid step exactly once.
+          paid: paidStepIds.has(s.id),
+          // Settlement state an operator/agent can read: paid | pending (delivered, not
+          // yet settled) | failed (settlement errored) | none (nothing to settle yet).
+          settlementStatus: (() => {
+            if (paidStepIds.has(s.id)) return 'paid';
+            const payee = s.payee ?? s.service?.stellarAddress ?? null;
+            if (s.status === StepStatus.RELEASED && payee && settlementUsdc > 0) return 'pending';
+            if (s.status === StepStatus.FAILED && s.error) return 'failed';
+            return 'none';
+          })(),
+          // Verification tier (T1 trustless / T2 attestable / T3 human) + whether this
+          // released step was TRUSTLESSLY verified (a T1 check the worker re-ran and
+          // passed, not merely accepted), so the Job view can badge a verified delivery.
+          tier: s.service?.tier ?? null,
+          verified: (() => {
+            const method = (s.service?.verification as { method?: string } | null)?.method;
+            return (
+              s.status === StepStatus.RELEASED &&
+              s.service?.tier === 'T1' &&
+              !!method &&
+              method !== 'attest' &&
+              method !== 'manual'
+            );
+          })(),
+          latencyMs: s.latencyMs,
+          error: s.error,
+          // Advisory LLM-judge signal for the buyer (0-5 + rationale); never gates pay.
+          qualityRating: s.qualityRating,
+          qualityNote: s.qualityNote,
+          // Acceptance milestones for a judged hire ({id,title,criteria,amountUsdc,status,
+          // score?,note?}[]); null for T1 / direct spends. Editable until the job runs.
+          milestones: s.milestones,
+          // A file the provider delivered: {url, hash, contentType, size} (downloadable + hash-verifiable).
+          artifact: s.artifact,
+          // Async progress a working step last reported: { pct?, message? }.
+          progress: s.progress,
+          // The question a provider asked mid-job (set while status is INPUT_REQUIRED):
+          // { requestId, prompt, schema? }. The buyer answers it to resume the job.
+          inputRequest: s.inputRequest,
+          // When held, the moment it auto-releases if left undisputed (the countdown).
+          releaseAt: s.releaseAt,
+          // The provider's returned result for this step, so the buyer sees what
+          // they paid for (truncated to 2000 chars at execution time).
+          output: s.output,
+        };
+      }),
       receipts: t.payments.map((p) => ({
         id: p.id,
         amount: Number(p.amount),
