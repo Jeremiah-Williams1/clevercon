@@ -1,6 +1,7 @@
 name: release-rehearsal
 
-# Rehearses the npm package release (SDK, then MCP) against a throwaway local registry.
+# Rehearses the npm package release (SDK, then MCP) against throwaway local registries:
+# first the publish and version rules, then the real release-plan.mjs and release-publish.sh in both modes.
 # Nothing is published anywhere real, and no secrets or npm tokens are involved.
 on:
   pull_request:
@@ -12,9 +13,12 @@ on:
       - 'ops/ci/check-versions.mjs'
       - 'ops/ci/registry-up.sh'
       - 'ops/ci/release-rehearsal.sh'
+      - 'ops/ci/release-flow-rehearsal.sh'
+      - 'ops/ci/release-plan.mjs'
+      - 'ops/ci/release-publish.sh'
       - '.github/workflows/release-rehearsal.yml'
   push:
-    branches: [infra/**]
+    branches: [infra/main]
     paths:
       - 'packages/agent-sdk/**'
       - 'packages/mcp/**'
@@ -22,6 +26,9 @@ on:
       - 'ops/ci/check-versions.mjs'
       - 'ops/ci/registry-up.sh'
       - 'ops/ci/release-rehearsal.sh'
+      - 'ops/ci/release-flow-rehearsal.sh'
+      - 'ops/ci/release-plan.mjs'
+      - 'ops/ci/release-publish.sh'
       - '.github/workflows/release-rehearsal.yml'
   workflow_dispatch:
 
@@ -36,7 +43,7 @@ jobs:
   rehearse:
     name: rehearse release
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -47,16 +54,23 @@ jobs:
 
       - run: npm ci
 
-      - name: Start the local registry and run the rehearsal
+      - name: Publish and version rules (local registry)
         run: |
           bash ops/ci/registry-up.sh
           bash ops/ci/release-rehearsal.sh
 
-      - name: Registry log (on failure)
+      - name: Release plan and publish scripts, both modes (second local registry)
+        run: |
+          REGISTRY_PORT=4874 OUT_DIR=.ci-out-flow bash ops/ci/registry-up.sh
+          REGISTRY=http://127.0.0.1:4874/ bash ops/ci/release-flow-rehearsal.sh
+
+      - name: Registry logs (on failure)
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: verdaccio-log
-          path: .ci-out/verdaccio/verdaccio.log
+          name: verdaccio-logs
+          path: |
+            .ci-out/verdaccio/verdaccio.log
+            .ci-out-flow/verdaccio/verdaccio.log
           retention-days: 3
           if-no-files-found: ignore
