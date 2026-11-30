@@ -8,8 +8,11 @@
 //   staging: a new target is published as <target>-next.<RUN_NUMBER> under dist-tag "next" (CI adds the suffix; never committed)
 //   prod:    a new target is published as <target> under "latest", and only if a <target>-next.* is already on the
 //            registry (it was pre-released). A git tag <name>-v<target> is created after the publish.
-// A target that is already on the registry is skipped when the package is unchanged since its tag, and is an
-// error when the package changed ("edited but not bumped"). A missing baseline tag only warns and skips.
+// A target that is already on the registry is skipped when the package's PUBLISHED INPUTS are unchanged since
+// its tag, and is an error when they changed ("edited but not bumped"). Published inputs are the files that end up
+// in the tarball or build it (src, README, package.json, tsconfig files, the MCP's build.mjs); tests and examples
+// do not count. The MCP bundles the SDK's source, so an SDK source change since the MCP's tag only WARNS.
+// A missing baseline tag only warns and skips. Known limit: a dependency update in the root lockfile is not seen.
 //
 // REGISTRY=<url> points the lookups elsewhere (the rehearsal uses a local registry).
 // Output: a table on stdout and in the job summary, and `plan=<json>` in $GITHUB_OUTPUT when it is set.
@@ -22,8 +25,19 @@ const MODE = process.env.MODE;
 const RUN_NUMBER = process.env.RUN_NUMBER || '';
 const REGISTRY = process.env.REGISTRY || 'https://registry.npmjs.org/';
 const PACKAGES = [
-  { dir: 'packages/agent-sdk', tag: 'agent-sdk' }, // publish order: the SDK first, the MCP second
-  { dir: 'packages/mcp', tag: 'mcp' },
+  // publish order: the SDK first, the MCP second
+  {
+    dir: 'packages/agent-sdk',
+    tag: 'agent-sdk',
+    inputs: ['src', 'README.md', 'package.json', 'tsconfig.json', 'tsconfig.build.json'],
+    bundles: [],
+  },
+  {
+    dir: 'packages/mcp',
+    tag: 'mcp',
+    inputs: ['src', 'README.md', 'package.json', 'tsconfig.json', 'tsconfig.build.json', 'build.mjs'],
+    bundles: ['packages/agent-sdk/src'], // bundled into the MCP at build time
+  },
 ];
 
 if (!['staging', 'prod'].includes(MODE)) {
@@ -81,10 +95,10 @@ function tagExists(tag) {
   return execFileSync('git', ['tag', '--list', tag], { encoding: 'utf8' }).trim() === tag;
 }
 
-// true when the package folder differs between the tag and HEAD
-function changedSince(tag, dir) {
+// true when any of the given paths differs between the tag and HEAD
+function changedSince(tag, paths) {
   try {
-    execFileSync('git', ['diff', '--quiet', tag, 'HEAD', '--', dir]);
+    execFileSync('git', ['diff', '--quiet', tag, 'HEAD', '--', ...paths]);
     return false;
   } catch (e) {
     if (e.status === 1) return true;
@@ -125,11 +139,15 @@ for (const p of PACKAGES) {
     if (!tagExists(tag)) {
       warnings.push(`${name}@${target}: no baseline tag ${tag}, so "edited but not bumped" cannot be checked; skipping`);
       entry.reason = `already published; no baseline tag ${tag}`;
-    } else if (changedSince(tag, p.dir)) {
-      errors.push(`${name}@${target}: ${p.dir} changed since ${tag} but the version was not bumped; bump it in package.json`);
+    } else if (changedSince(tag, p.inputs.map((f) => join(p.dir, f)))) {
+      errors.push(`${name}@${target}: files that are published changed in ${p.dir} since ${tag} but the version was not bumped; bump it in package.json`);
       entry.reason = `changed since ${tag}; bump the version`;
     } else {
       entry.reason = `already released, unchanged since ${tag}`;
+      if (p.bundles.length && changedSince(tag, p.bundles)) {
+        warnings.push(`${name}@${target}: ${p.bundles.join(', ')} changed since ${tag} and is bundled into this package; its users do not get the change until it is released again`);
+        entry.reason += ' (bundled source changed: consider releasing)';
+      }
     }
     continue;
   }
