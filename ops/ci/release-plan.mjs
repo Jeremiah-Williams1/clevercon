@@ -11,7 +11,7 @@
 // A target that is already on the registry is skipped when the package's PUBLISHED INPUTS are unchanged since
 // its tag, and is an error when they changed ("edited but not bumped"). Published inputs are the files that end up
 // in the tarball or build it (src, README, package.json, tsconfig files, the MCP's build.mjs); tests and examples
-// do not count. The MCP bundles the SDK's source, so an SDK source change since the MCP's tag only WARNS.
+// do not count, nor do *.test.ts files. The MCP bundles the SDK's source, so an SDK source change since the MCP's tag only WARNS.
 // A missing baseline tag only warns and skips. Known limit: a dependency update in the root lockfile is not seen.
 //
 // REGISTRY=<url> points the lookups elsewhere (the rehearsal uses a local registry).
@@ -98,7 +98,7 @@ function tagExists(tag) {
 // true when any of the given paths differs between the tag and HEAD
 function changedSince(tag, paths) {
   try {
-    execFileSync('git', ['diff', '--quiet', tag, 'HEAD', '--', ...paths]);
+    execFileSync('git', ['diff', '--quiet', tag, 'HEAD', '--', ...paths, ':(exclude,glob)**/*.test.ts']);
     return false;
   } catch (e) {
     if (e.status === 1) return true;
