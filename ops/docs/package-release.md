@@ -60,12 +60,18 @@ ignores the filter.
 
 ## The rehearsal
 
-`release-rehearsal.yml` starts Verdaccio (a throwaway npm registry) on the runner and, with no secrets,
-publishes a pre-release and a stable version of both packages, installs the MCP like a user, starts it,
-and checks that a repeated version, a lower version and a wrong SDK range are blocked.
+`release-rehearsal.yml` runs two practice releases on throwaway npm registries (Verdaccio) on the runner,
+with no secrets:
 
-It does **not** prove npm trusted publishing or provenance (they need the real npm), and it does not yet
-drive `release-plan.mjs` and `release-publish.sh`.
+1. `release-rehearsal.sh` publishes a pre-release and a stable version of both packages, installs the MCP
+   like a user, starts it, and checks that a repeated version, a lower version and a wrong SDK range are blocked.
+2. `release-flow-rehearsal.sh` runs the real `release-plan.mjs` and `release-publish.sh` in both modes: a first
+   release (staging, then prod with git tags), an unchanged release is skipped, changes to examples and tests are
+   ignored, a README change without a bump is blocked, a bump publishes as a pre-release and the MCP warns about
+   the bundled SDK source, and blocked cases (prod without a pre-release, a lower version, a pre-release
+   version in `package.json`).
+
+It does **not** prove npm trusted publishing or provenance (they need the real npm).
 
 ## Reading a failure
 

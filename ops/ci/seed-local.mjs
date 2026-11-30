@@ -30,8 +30,22 @@ const faucet = Keypair.random();
 const fb = await fetch(`${need('LOCAL_FRIENDBOT_URL')}?addr=${faucet.publicKey()}`);
 if (!fb.ok) throw new Error(`friendbot failed: ${fb.status}`);
 
+// Friendbot answers before Horizon has ingested the ledger that created the account, so a first
+// lookup can return 404. That is a race, not a failure: wait for the account to appear.
+async function loadWhenIngested(pk) {
+  for (let i = 0; i < 30; i++) {
+    try {
+      return await horizon.loadAccount(pk);
+    } catch (e) {
+      if (e?.response?.status !== 404 && e?.name !== 'NotFoundError') throw e;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  }
+  throw new Error(`account ${pk} is still not on Horizon after 30 seconds (friendbot said ok)`);
+}
+
 async function submit(kp, op) {
-  const acct = await horizon.loadAccount(kp.publicKey());
+  const acct = await loadWhenIngested(kp.publicKey());
   const tx = new TransactionBuilder(acct, { fee: BASE_FEE, networkPassphrase: passphrase })
     .addOperation(op)
     .setTimeout(60)
